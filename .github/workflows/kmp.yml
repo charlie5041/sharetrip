@@ -19,6 +19,9 @@ concurrency:
   group: kmp-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  FIREBASE_TOOLS: firebase-tools@15
+
 jobs:
   # Which builds can this pull request's files affect?
   #   android only: kmp/androidApp/, composeApp/src/androidMain/
@@ -72,6 +75,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
+    # Pull requests can only read the Gradle cache that main's releases
+    # save. Without these, setup-gradle keys the cache by job name, so this
+    # job restored whichever main job saved last (often the other platform)
+    # and rebuilt everything. Same values as the release job in ci.yml.
+    env:
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: android
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: v1
     defaults:
       run:
         working-directory: kmp
@@ -103,6 +113,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    # Same Gradle cache as the web release in ci.yml (see the Android job).
+    env:
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: web
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: v1
     defaults:
       run:
         working-directory: kmp
@@ -118,33 +132,39 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
       # Safari 27.2 shows a white page if Skia is reached through tail calls.
       - run: node tools/check-tail-calls.mjs composeApp/build/dist/wasmJs/productionExecutable
       # Lists the build's files in sw.js so the web app opens offline.
       - run: node tools/offline.mjs composeApp/build/dist/wasmJs/productionExecutable
+      # Each file is compressed once, all CPUs at a time (it used to be
+      # compressed twice, one after another, which took about a minute).
       - name: Sizes
         run: |
           command -v brotli >/dev/null || sudo apt-get install -y -qq brotli
           web=composeApp/build/dist/wasmJs/productionExecutable
+          sizes="$RUNNER_TEMP/sizes.txt"
+          # bytes, brotli bytes and path, tab-separated; .map files are left out.
+          (cd $web && find . -type f ! -name '*.map' -print0 \
+            | xargs -0 -P "$(nproc)" -n 1 sh -c 'printf "%d\t%d\t%s\n" "$(stat -c%s "$1")" "$(brotli -c -q 11 "$1" | wc -c)" "$1"' _) > "$sizes"
           {
             echo "## 網頁大小"
             echo "| 項目 | 大小 |"
             echo "|---|---|"
             echo "| 網頁全部檔案 | $(du -sk $web | cut -f1) KB |"
-            echo "| 網頁首次下載（brotli 後，不含 .map） | $(cd $web && for f in $(find . -type f ! -name '*.map' ! -name '*.txt'); do brotli -c -q 11 "$f" | wc -c; done | awk '{s+=$1} END {print int(s/1024)}') KB |"
+            echo "| 網頁首次下載（brotli 後，不含 .map） | $(awk -F '\t' '$3 !~ /\.txt$/ {s+=$2} END {print int(s/1024)}' "$sizes") KB |"
             echo
             echo '```'
             echo "原始KB  brotliKB  檔案"
-            (cd $web && find . -type f ! -name '*.map' | while read -r f; do
-              printf '%7d %9d  %s\n' $(( $(stat -c%s "$f") / 1024 )) $(( $(brotli -c -q 11 "$f" | wc -c) / 1024 )) "$f"
-            done | sort -rn | head -20)
+            awk -F '\t' '{printf "%7d %9d  %s\n", int($1/1024), int($2/1024), $3}' "$sizes" | sort -rn | head -20
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # Opens the web build at phone and desktop sizes; fails on a start-up crash.
       - name: Web smoke test
         run: |
           mkdir -p "$RUNNER_TEMP/smoke" && cd "$RUNNER_TEMP/smoke"
-          npm init -y >/dev/null && npm install --silent playwright@1.56.1
+          npm init -y >/dev/null && npm install --silent --prefer-offline --no-audit --no-fund playwright@1.56.1
           cp "$GITHUB_WORKSPACE/kmp/tools/smoke.mjs" .
           (cd "$GITHUB_WORKSPACE/kmp/composeApp/build/dist/wasmJs/productionExecutable" && python3 -m http.server 8080 >/dev/null 2>&1 &)
           sleep 2
@@ -175,7 +195,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: npm install -g firebase-tools
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
+      - run: npm install -g --prefer-offline --no-audit --no-fund "$FIREBASE_TOOLS"
       # A preview channel is a separate, expiring address; the live site
       # tripshare-tw.web.app is not changed.
       - name: Deploy preview channel

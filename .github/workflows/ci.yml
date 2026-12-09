@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Sends main to testers again without a version bump, for a distribute
-  # job that failed for a reason outside the code (the Mac asleep, a
-  # keychain problem). Run it from the Actions tab on main.
+  # Sends main to testers again without a version bump, for a release job
+  # that failed for a reason outside the code (a Firebase outage, an expired
+  # secret). Run it from the Actions tab on main.
   workflow_dispatch:
     inputs:
       platform:
@@ -15,13 +15,103 @@ on:
         options: [both, android, web]
         default: both
 
+# A new push to a pull request cancels its run still in progress. Pushes to
+# main each get their own group (the commit), so a release is never
+# cancelled or dropped by the push after it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # One major version for every job, so the npm cache keeps hitting.
+  FIREBASE_TOOLS: firebase-tools@15
+
 jobs:
+  # What does this push or pull request need?
+  #   kotlin:  the shared logic's tests (kmp/core/ or the Gradle setup changed)
+  #   rules:   the rules tests, and on main the rules deploy (firestore.rules,
+  #            firebase.json or test/rules/ changed)
+  #   release: main's versionCode in kmp/version.properties changed (or the
+  #            workflow was run by hand). Raising it is what ships a build to
+  #            testers; other pushes to main ship nothing.
+  # A push to main without a version bump and without a rules change runs
+  # nothing else: its code was already tested on the pull request.
+  #
+  # A release always builds and ships both Android and web, even when the
+  # changes look one-sided: merges without a version bump pile up between
+  # releases, so this push alone doesn't show what changed, and skipping one
+  # side would leave it on an older version than the other.
+  changes:
+    name: What to run
+    runs-on: ubuntu-latest
+    outputs:
+      kotlin: ${{ steps.pick.outputs.kotlin }}
+      rules: ${{ steps.pick.outputs.rules }}
+      release: ${{ steps.pick.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          kotlin=false; rules=false; release=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            # Run by hand on main to send main to testers again.
+            echo "kotlin=true rules=true release=true" | tr ' ' '\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            from=$(git merge-base "$BASE" HEAD)
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            from=$BEFORE
+          else
+            # A new branch or a force push: compare with the parent.
+            from=HEAD~1
+          fi
+          files=$(git diff --name-only "$from" HEAD)
+          while read -r f; do
+            case "$f" in
+              kmp/core/*|kmp/build.gradle.kts|kmp/settings.gradle.kts|kmp/gradle.properties|kmp/gradle/*|.github/workflows/ci.yml)
+                kotlin=true ;;
+            esac
+            case "$f" in
+              firestore.rules|firebase.json|test/rules/*|.github/workflows/ci.yml)
+                rules=true ;;
+            esac
+          done <<< "$files"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            now=$(sed -n 's/^versionCode=//p' kmp/version.properties)
+            was=$(git show "$from:kmp/version.properties" 2>/dev/null | sed -n 's/^versionCode=//p' || true)
+            echo "version: ${was:-unknown} -> $now"
+            if [ "$was" != "$now" ]; then
+              release=true
+            else
+              echo "::notice::Version $now unchanged; not distributing"
+            fi
+          fi
+          echo "::notice::kotlin tests: $kotlin, rules: $rules, release: $release"
+          {
+            echo "kotlin=$kotlin"
+            echo "rules=$rules"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+
   # The app is the Kotlin version in kmp/. Its full Android and web builds
   # run on pull requests in kmp.yml; here only the shared logic's tests,
-  # which need no Android SDK.
+  # which need no Android SDK. A release runs the same tests inside its own
+  # builds below, so it doesn't wait for this job.
   test:
     name: Kotlin tests
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.kotlin == 'true'
     runs-on: ubuntu-latest
+    # Reads the Android release's Gradle cache, which holds these modules.
+    env:
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: android
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: v1
     defaults:
       run:
         working-directory: kmp
@@ -36,72 +126,34 @@ jobs:
 
   rules:
     name: Firestore rules
+    needs: changes
+    if: needs.changes.outputs.rules == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
       # firebase-tools needs Java 21 or later for the emulator.
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
-      - run: npm install -g firebase-tools
+      - run: npm install -g --prefer-offline --no-audit --no-fund "$FIREBASE_TOOLS"
       - run: npm install
         working-directory: test/rules
       - run: npm test
         working-directory: test/rules
 
-  # Did this push to main change versionCode in kmp/version.properties?
-  # Raising it is what ships a build to testers; other pushes don't.
-  #
-  # A release always builds and ships both Android and web, even when the
-  # changes look one-sided: merges without a version bump pile up between
-  # releases, so this push alone doesn't show what changed, and skipping one
-  # side would leave it on an older version than the other. The two run side
-  # by side, so skipping Android wouldn't make a release finish sooner.
-  version:
-    name: Version changed
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    outputs:
-      changed: ${{ steps.compare.outputs.changed }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - id: compare
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          now=$(sed -n 's/^versionCode=//p' kmp/version.properties)
-          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            was=$(git show "$BEFORE:kmp/version.properties" 2>/dev/null | sed -n 's/^versionCode=//p')
-          else
-            was=
-          fi
-          echo "version: ${was:-unknown} -> $now"
-          if [ "$was" = "$now" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Version $now unchanged; not distributing"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  # Every push to main publishes main's firestore.rules once the rules
-  # tests pass, so a rules change can't be merged and forgotten: a write the
-  # live rules refuse is dropped without anyone seeing an error. Setup (the
-  # service account's roles) is in README → 發布設定.
+  # A push to main that changes the rules publishes main's firestore.rules
+  # once the rules tests pass, so a rules change can't be merged and
+  # forgotten: a write the live rules refuse is dropped without anyone seeing
+  # an error. Setup (the service account's roles) is in README → 發布設定.
   deploy-rules:
     name: Deploy Firestore rules
-    needs: [rules]
+    needs: [changes, rules]
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -122,7 +174,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: npm install -g firebase-tools
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
+      - run: npm install -g --prefer-offline --no-audit --no-fund "$FIREBASE_TOOLS"
       - name: Deploy
         run: |
           key="$RUNNER_TEMP/service-account.json"
@@ -135,9 +189,10 @@ jobs:
   # signed iOS app. It ships with the same version bump as Android.
   deploy-web:
     name: Deploy web app
-    needs: [test, rules, version]
+    needs: changes
     if: >-
-      needs.version.outputs.changed == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.release == 'true' &&
       inputs.platform != 'android'
     runs-on: ubuntu-latest
     concurrency:
@@ -145,6 +200,9 @@ jobs:
       cancel-in-progress: false
     env:
       FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+      # Shares its Gradle cache with the web build in kmp.yml (see there).
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: web
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: v1
     steps:
       - uses: actions/checkout@v5
       - name: Check secrets
@@ -158,11 +216,14 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v5
-      - run: ./gradlew --no-daemon :composeApp:wasmJsBrowserDistribution
+      # The shared logic's tests first: a failure stops the release.
+      - run: ./gradlew --no-daemon :core:jvmTest :composeApp:wasmJsBrowserDistribution
         working-directory: kmp
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
       # Safari 27.2 shows a white page if Skia is reached through tail calls.
       - run: node tools/check-tail-calls.mjs composeApp/build/dist/wasmJs/productionExecutable
         working-directory: kmp
@@ -170,7 +231,7 @@ jobs:
       # connection to open.
       - run: node tools/offline.mjs composeApp/build/dist/wasmJs/productionExecutable
         working-directory: kmp
-      - run: npm install -g firebase-tools
+      - run: npm install -g --prefer-offline --no-audit --no-fund "$FIREBASE_TOOLS"
       - name: Deploy
         run: |
           key="$RUNNER_TEMP/service-account.json"
@@ -181,10 +242,11 @@ jobs:
 
   distribute:
     name: Distribute Android
-    needs: [test, rules, version]
+    needs: changes
     # inputs.platform is empty on a push.
     if: >-
-      needs.version.outputs.changed == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.release == 'true' &&
       inputs.platform != 'web'
     runs-on: ubuntu-latest
     concurrency:
@@ -197,6 +259,9 @@ jobs:
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
       FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
       TESTER_GROUPS: ${{ vars.FIREBASE_TESTER_GROUPS || 'friends_android' }}
+      # Shares its Gradle cache with the Android build in kmp.yml (see there).
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: android
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: v1
     steps:
       - uses: actions/checkout@v5
         with:
@@ -236,12 +301,15 @@ jobs:
           keyPassword=$ANDROID_KEY_PASSWORD
           PROPS
       - uses: gradle/actions/setup-gradle@v5
-      - run: ./gradlew --no-daemon :androidApp:assembleRelease
+      # The shared logic's tests first: a failure stops the release.
+      - run: ./gradlew --no-daemon :core:jvmTest :androidApp:assembleRelease
         working-directory: kmp
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: npm install -g firebase-tools
+          cache: npm
+          cache-dependency-path: test/rules/package-lock.json
+      - run: npm install -g --prefer-offline --no-audit --no-fund "$FIREBASE_TOOLS"
       - name: Upload to App Distribution
         env:
           BEFORE: ${{ github.event.before }}

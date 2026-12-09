@@ -27,6 +27,6 @@ cd test/rules && npm install && npm test
 
 ## 發布
 
-把 `kmp/version.properties` 的 `versionCode` 加 1（需要的話一起改 `versionName`）並推上 `main`，CI 會跑測試、部署 `firestore.rules`、建 Android 版發給測試人員，並部署網頁版。只推上 `main` 不改版號時，只會部署規則。
+把 `kmp/version.properties` 的 `versionCode` 加 1（需要的話一起改 `versionName`）並推上 `main`，CI 會跑共用邏輯的測試、建 Android 版發給測試人員，並部署網頁版。這次推送有改到 `firestore.rules`、`firebase.json` 或 `test/rules/` 時，另外跑規則測試並部署規則。只推上 `main` 不改版號、也沒改規則時，CI 不做別的事（程式碼在 PR 時已經測過）。
 
 CI 需要的金鑰與帳號都放在 GitHub Actions secrets，不放進 repo。
